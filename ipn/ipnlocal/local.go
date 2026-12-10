@@ -64,6 +64,7 @@ import (
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/netutil"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/routemanager"
 	"tailscale.com/net/traffic"
@@ -80,6 +81,7 @@ import (
 	"tailscale.com/types/dnstype"
 	"tailscale.com/types/empty"
 	"tailscale.com/types/key"
+	"tailscale.com/types/lazy"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/types/netmap"
@@ -273,7 +275,8 @@ type LocalBackend struct {
 	metrics                  metrics
 	e                        wgengine.Engine // non-nil; TODO(bradfitz): remove; use sys
 	store                    ipn.StateStore  // non-nil; TODO(bradfitz): remove; use sys
-	dialer                   *tsdial.Dialer  // non-nil; TODO(bradfitz): remove; use sys
+	dialer                   *tsdial.Dialer // non-nil; TODO(bradfitz): remove; use sys
+	serveLoopbackDial        lazy.SyncValue[netx.DialFunc]
 	pushDeviceToken          syncs.AtomicValue[string]
 	backendLogID             logid.PublicID // or zero value if logging not in use
 	unregisterSysPolicyWatch func()

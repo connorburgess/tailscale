@@ -7,11 +7,14 @@ package proxymap
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"tailscale.com/syncs"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/mak"
 )
 
@@ -77,6 +80,63 @@ func (m *Mapper) UnregisterIPPortIdentity(proto string, ipport netip.AddrPort) {
 	defer m.mu.Unlock()
 	k := mappingKey{proto, ipport}
 	delete(m.m, k) // safe to delete from a nil map
+}
+
+// RegisterConn registers tsIP as the identity for c's local IP:port under proto
+// and returns a [net.Conn] whose Close unregisters the mapping before closing c.
+//
+// Unregistering before closing c ensures the kernel continues holding c's local
+// port until the mapping is removed, even when a caller such as pipetcp.Pipe
+// closes the connection directly before deferred cleanup runs. If c implements
+// [nettype.TCPWriteCloser], the returned wrapper preserves CloseWrite.
+func (m *Mapper) RegisterConn(proto string, c net.Conn, tsIP netip.Addr) (net.Conn, error) {
+	ap, err := connLocalAddrPort(c)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.RegisterIPPortIdentity(proto, ap, tsIP); err != nil {
+		return nil, err
+	}
+	u := &unregisterOnCloseConn{
+		Conn: c,
+		unregister: func() {
+			m.UnregisterIPPortIdentity(proto, ap)
+		},
+	}
+	if hc, ok := c.(nettype.TCPWriteCloser); ok {
+		return &unregisterOnCloseTCPConn{
+			unregisterOnCloseConn: u,
+			TCPWriteCloser:        hc,
+		}, nil
+	}
+	return u, nil
+}
+
+func connLocalAddrPort(c net.Conn) (netip.AddrPort, error) {
+	switch la := c.LocalAddr().(type) {
+	case *net.TCPAddr:
+		return netip.AddrPortFrom(la.AddrPort().Addr().Unmap(), la.AddrPort().Port()), nil
+	case *net.UDPAddr:
+		return netip.AddrPortFrom(la.AddrPort().Addr().Unmap(), la.AddrPort().Port()), nil
+	default:
+		return netip.AddrPort{}, fmt.Errorf("proxymap: unsupported local address type %T", c.LocalAddr())
+	}
+}
+
+type unregisterOnCloseConn struct {
+	net.Conn
+	once       sync.Once
+	unregister func()
+}
+
+func (c *unregisterOnCloseConn) Close() error {
+	c.once.Do(c.unregister)
+	return c.Conn.Close()
+}
+
+type unregisterOnCloseTCPConn struct {
+	*unregisterOnCloseConn
+	nettype.TCPWriteCloser
 }
 
 var whoIsSleeps = [...]time.Duration{

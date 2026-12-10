@@ -41,7 +41,9 @@ import (
 	"tailscale.com/net/netaddr"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netutil"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/tlsdial"
+	"tailscale.com/proxymap"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
@@ -704,6 +706,11 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 			var err error
 			if socketPath, isUnix := strings.CutPrefix(backDst, "unix:"); isUnix {
 				backConn, err = b.dialServeUnixSocket(ctx, socketPath)
+			} else if httpCtx.Funnel == nil {
+				dial := b.serveLoopbackDial.Get(func() netx.DialFunc {
+					return b.dialer.SystemDialerWithControl(proxymap.BindLoopbackControlContext)
+				})
+				backConn, err = dial(ctx, "tcp", backDst)
 			} else {
 				backConn, err = b.dialer.SystemDial(ctx, "tcp", backDst)
 			}
@@ -715,7 +722,22 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 				}
 				return nil
 			}
+
+			// Register the client's address so a loopback backend can WhoIs it.
+			// Funnel sources are internet addresses, so they never get an identity.
+			// RegisterConn wraps backConn so Close unregisters before closing the
+			// underlying socket (including when pipetcp.Pipe closes backConn).
+			if la, ok := backConn.LocalAddr().(*net.TCPAddr); ok && la.IP.IsLoopback() && httpCtx.Funnel == nil {
+				wrapped, err := b.sys.ProxyMapper().RegisterConn("tcp", backConn, srcAddr.Addr().Unmap())
+				if err != nil {
+					backConn.Close()
+					b.logf("localbackend: could not register TCP mapping %v: %v", netaddr.Unmap(la.AddrPort()), err)
+					return nil
+				}
+				backConn = wrapped
+			}
 			defer backConn.Close()
+
 			if sni := tcph.TerminateTLS(); sni != "" {
 				tlsConn := tls.Server(conn, b.serveTLSConfig(func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 					if cert, ok := b.getACMETLSALPNCert(hi); ok {
@@ -752,17 +774,6 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 					return nil
 				}
 				conn = tlsConn
-			}
-
-			// Register the client's address so a loopback backend can WhoIs it.
-			// Funnel sources are internet addresses, so they never get an identity.
-			if la, ok := backConn.LocalAddr().(*net.TCPAddr); ok && la.IP.IsLoopback() && httpCtx.Funnel == nil {
-				backLocal := netaddr.Unmap(la.AddrPort())
-				if err := b.sys.ProxyMapper().RegisterIPPortIdentity("tcp", backLocal, srcAddr.Addr().Unmap()); err != nil {
-					b.logf("localbackend: could not register TCP mapping %v: %v", backLocal, err)
-					return nil
-				}
-				defer b.sys.ProxyMapper().UnregisterIPPortIdentity("tcp", backLocal)
 			}
 
 			return b.forwardTCPWithProxyProtocol(conn, backConn, tcph.ProxyProtocol(), srcAddr, dport, backDst)

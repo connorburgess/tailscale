@@ -323,7 +323,10 @@ func changeAffectsConn(delta *netmon.ChangeDelta, conn net.Conn) bool {
 	if la == nil || ra == nil {
 		return false // not TCP
 	}
-	lip, rip := la.AddrPort().Addr(), ra.AddrPort().Addr()
+	lip, rip := la.AddrPort().Addr().Unmap(), ra.AddrPort().Addr().Unmap()
+	if lip.IsLoopback() && rip.IsLoopback() {
+		return false
+	}
 
 	if delta.IsInitialState {
 		return false
@@ -565,6 +568,38 @@ func (d *Dialer) SetSystemDialerForTest(fn netx.DialFunc) {
 // connections if the default interface changes. It is used to connect to
 // Control and (in the future, as of 2022-04-27) DERPs..
 func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.systemDial(ctx, network, addr, func(netMon *netmon.Monitor) netns.Dialer {
+		d.netnsDialerOnce.Do(func() {
+			d.netnsDialer = netns.NewDialer(d.logf, netMon)
+		})
+		return d.netnsDialer
+	})
+}
+
+// SystemDialerWithControl returns a DialFunc like [Dialer.SystemDial], except
+// that when using the default netns dialer it runs control on the raw
+// connection before dialing, after any netns socket setup.
+//
+// The returned DialFunc caches the underlying netns dialer and may be reused
+// across dials. If a custom system dialer is installed via
+// [Dialer.SetSystemDialer], control is not called.
+func (d *Dialer) SystemDialerWithControl(control func(ctx context.Context, network, address string, c syscall.RawConn) error) netx.DialFunc {
+	var once sync.Once
+	var nd netns.Dialer
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return d.systemDial(ctx, network, addr, func(netMon *netmon.Monitor) netns.Dialer {
+			once.Do(func() {
+				nd = netns.FromDialer(d.logf, netMon, &net.Dialer{
+					KeepAlive:      netknob.PlatformTCPKeepAlive(),
+					ControlContext: control,
+				})
+			})
+			return nd
+		})
+	}
+}
+
+func (d *Dialer) systemDial(ctx context.Context, network, addr string, getDialer func(*netmon.Monitor) netns.Dialer) (net.Conn, error) {
 	d.mu.Lock()
 	if d.netMon == nil && d.sysDial == nil {
 		d.mu.Unlock()
@@ -574,6 +609,8 @@ func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn
 		return nil, errors.New("SystemDial requires a netmon.Monitor; call SetNetMon first")
 	}
 	closed := d.closed
+	netMon := d.netMon
+	sysDial := d.sysDial
 	d.mu.Unlock()
 	if closed {
 		return nil, net.ErrClosed
@@ -581,13 +618,10 @@ func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn
 
 	var c net.Conn
 	var err error
-	if d.sysDial != nil {
-		c, err = d.sysDial(ctx, network, addr)
+	if sysDial != nil {
+		c, err = sysDial(ctx, network, addr)
 	} else {
-		d.netnsDialerOnce.Do(func() {
-			d.netnsDialer = netns.NewDialer(d.logf, d.netMon)
-		})
-		c, err = d.netnsDialer.DialContext(ctx, network, addr)
+		c, err = getDialer(netMon).DialContext(ctx, network, addr)
 	}
 	if err != nil {
 		return nil, err
